@@ -1395,3 +1395,65 @@ class TestCacheFlagInteractions:
             cache_preprocessed=False, use_boundary_cache=False,
         )
         _assert_containers_equal(r1, r2)
+
+
+@pytest.mark.parametrize("first,second", [(0.5, 0.6), (0.6, 0.5)])
+@pytest.mark.parametrize("stage", ["preprocessed", "boundary", "loaded"])
+def test_cache_respects_requested_time_partition(
+    tmp_path, library_dir, monkeypatch, first, second, stage
+):
+    """Force the lookup down to each tier before changing only the split."""
+    from test.data.datasources.base.conftest import InMemorySingleSourceLoader
+    from picid.data.split_strategies import TimeSplitter
+
+    shared = tmp_path / "shared"
+
+    def run(ratio, directory):
+        loader = InMemorySingleSourceLoader(
+            data_splitter=TimeSplitter(
+                train=ratio,
+                val=0.25,
+                seq_len=10,
+                pred_len=1,
+                create_splits_for=["features", "timestamps", "target"],
+            )
+        )
+        pp = PreProcessor(
+            datasource=loader,
+            transforms=ConfigTransformManager(
+                transforms_config=_TRANSFORM_CONFIG_WITH_CACHE_POINT
+            ),
+        )
+        data = pp.pipeline(
+            data_cache_path=str(directory),
+            data_library_part_path=library_dir,
+            transform_library_part_path=library_dir,
+            cache_preprocessed=True,
+        )
+        return {
+            key: np.asarray(data["timestamps"][key][0])[
+                data["split_masks"][key][0]
+            ].tolist()
+            for key in ("train", "val", "test")
+        }
+
+    run(first, shared)
+    if stage != "preprocessed":
+        (shared / "preprocessed").rename(tmp_path / "previous_final")
+    if stage == "loaded":
+        (shared / "boundary").rename(tmp_path / "previous_boundary")
+
+    start = int(200 * second)
+    expected = {
+        "train": list(range(start)),
+        "val": list(range(start, start + 50)),
+        "test": list(range(start + 50, 200)),
+    }
+    assert run(second, tmp_path / "cold") == expected
+    assert run(second, shared) == expected
+
+    def unexpected_load(self):
+        pytest.fail("An identical request should reuse cached data")
+
+    monkeypatch.setattr(InMemorySingleSourceLoader, "_load_data", unexpected_load)
+    assert run(second, shared) == expected

@@ -34,8 +34,9 @@ class TimeSplitter(TimeSeriesSplitter):
         self.label_len = label_len
         self.pred_len = pred_len
         self.splits_dict = None
-        self.create_splits_for = kwargs.get(
-            "create_splits_for", ["features", "timestamps"]
+        self._split_length = None
+        self.create_splits_for = list(
+            kwargs.get("create_splits_for", ["features", "timestamps"])
         )
 
     def get_splits(self, data: np.ndarray) -> dict:
@@ -155,6 +156,19 @@ class TimeSplitter(TimeSeriesSplitter):
         }
         return splits, masks
 
+    def get_cache_fingerprint(self) -> dict[str, Any]:
+        """Describe the split policy without including computed rows or masks."""
+        return {
+            "_target_": f"{type(self).__module__}.{type(self).__qualname__}",
+            "train": self.train,
+            "val": self.val,
+            "test": self.test,
+            "seq_len": self.seq_len,
+            "label_len": self.label_len,
+            "pred_len": self.pred_len,
+            "create_splits_for": list(self.create_splits_for),
+        }
+
     def split_data(
         self, data_dict: Dict[str, Any], split_variable: str
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -175,16 +189,13 @@ class TimeSplitter(TimeSeriesSplitter):
         """
         data = data_dict[split_variable]
 
-        if self.splits_dict is None:
+        # The loader adds masks after the first variable. Start each new
+        # payload with its own masks even when the previous length matches.
+        if self._split_length != len(data) or not data_dict.get("split_masks"):
             self.splits_dict, self.split_masks = self.get_splits(data)
+            self._split_length = len(data)
 
-        train_data = data[self.splits_dict["train"][0] : self.splits_dict["train"][1]]
-        val_data = data[self.splits_dict["val"][0] : self.splits_dict["val"][1]]
-        test_data = data[self.splits_dict["test"][0] : self.splits_dict["test"][1]]
-
-        splitted_data = {"train": train_data, "val": val_data, "test": test_data}
-
-        return splitted_data, self.split_masks
+        return self._slice_rows(data, self.splits_dict), self.split_masks
 
     def __repr__(self):
         return f"SimpleSplitter(train={self.train}, val={self.val}, test={self.test})"

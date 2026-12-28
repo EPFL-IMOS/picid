@@ -448,3 +448,80 @@ class TestTimeStampSplitterEdgeCases:
             assert "train" in splits
         except (ValueError, TypeError):
             pass  # Expected if strict pd.Series required
+
+
+@pytest.mark.parametrize("lookback", [0, 4])
+def test_validation_ends_at_test_cutoff_before_lookback(lookback):
+    """Day alignment may round training forward, never validation into test."""
+    dates = pd.Series(pd.date_range("2020-01-01", periods=168, freq="h"))
+    splitter = TimeStampSplitter(
+        test_start="2020-01-05 12:00",
+        test_end="2020-01-06 20:00",
+        train_ratio=0.5,
+        val_ratio=0.5,
+        seq_len=4,
+        pred_len=2,
+        apply_lookback=bool(lookback),
+    )
+    splits, masks = splitter.get_splits(np.arange(len(dates)), dates)
+    assert splits == {
+        "train": (0, 72),
+        "val": (72 - lookback, 108),
+        "test": (108 - lookback, 140),
+    }
+    for key, start, stop in [("train", 0, 72), ("val", 72, 108), ("test", 108, 140)]:
+        np.testing.assert_array_equal(
+            np.arange(*splits[key])[masks[key]], np.arange(start, stop)
+        )
+
+
+def test_cutoff_does_not_borrow_test_rows_for_short_validation():
+    dates = pd.Series(pd.date_range("2020-01-01", periods=168, freq="h"))
+    # Training rounds from hour 68 to 72. Require more than the remaining 26 hours.
+    splitter = TimeStampSplitter(test_start=dates[98], seq_len=24, pred_len=4)
+    with pytest.raises(ValueError, match="Validation split too short"):
+        splitter.get_splits(np.arange(len(dates)), dates)
+
+
+@pytest.mark.parametrize("corruption", ["swap", "missing"])
+def test_timestamp_search_requires_a_complete_ordered_timeline(corruption):
+    dates = pd.Series(pd.date_range("2020-01-01", periods=168, freq="h"))
+    splitter = TimeStampSplitter(test_start=dates[108], seq_len=4, pred_len=2)
+    if corruption == "swap":
+        dates.iloc[100], dates.iloc[120] = dates.iloc[120], dates.iloc[100]
+    else:
+        dates.iloc[100] = pd.NaT
+    with pytest.raises(ValueError, match="chronological"):
+        splitter.get_splits(np.arange(len(dates)), dates)
+
+
+def test_new_timeline_refreshes_cutoff_and_keeps_ties_together():
+    dates = pd.Series(pd.date_range("2020-01-01", periods=168, freq="h"))
+    splitter = TimeStampSplitter(test_start=dates[108], seq_len=4, pred_len=2)
+    values = np.arange(len(dates))
+    payload = {"features": values, "target": values}
+    for shift, expected in [(0, 108), (24, 84)]:
+        timeline = dates + pd.Timedelta(hours=shift)
+        timeline.iloc[expected + 1] = timeline.iloc[expected]
+        timeline.index = values.astype(float)
+        payload["timestamps"] = timeline
+        features, masks = splitter.split_data(payload, "features")
+        payload["timestamps"], _ = splitter.split_data(payload, "timestamps")
+        target, _ = splitter.split_data(payload, "target")
+        # Keep previous masks to check that they cannot override a new timeline.
+        payload["split_masks"] = masks
+        assert len(payload["timestamps"]["val"]) == len(masks["val"])
+        for result in (features, target):
+            assert result["val"][-1] == expected - 1
+            assert result["test"][0] == expected
+        assert (payload["timestamps"]["test"].iloc[:2] == splitter.test_start).all()
+
+
+def test_interleaved_timeline_cannot_supply_another_targets_offsets():
+    dates = pd.Series(pd.date_range("2020-01-01", periods=168, freq="h"))
+    splitter = TimeStampSplitter(test_start=dates[108], seq_len=4, pred_len=2)
+    first = {"timestamps": dates + pd.Timedelta(days=1), "target": np.arange(168)}
+    first["timestamps"], _ = splitter.split_data(first, "timestamps")
+    splitter.split_data({"timestamps": dates}, "timestamps")
+    with pytest.raises(ValueError, match="current timeline"):
+        splitter.split_data(first, "target")

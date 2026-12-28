@@ -532,3 +532,29 @@ class TestTimeSplitterEdgeCases:
         assert "train" in splits
         assert "val" in splits
         assert "test" in splits
+
+
+def test_split_positions_follow_source_length_even_with_numeric_index():
+    import pandas as pd
+
+    splitter = TimeSplitter(train=0.5, val=0.25, seq_len=5, pred_len=2)
+    for n in (100, 120):
+        rows = pd.DataFrame({"row": np.arange(n)}, index=np.arange(n, dtype=float))
+        parts, masks = splitter.split_data({"features": rows}, "features")
+        assert len(parts["train"]) == n // 2
+        eligible = [
+            parts[key]["row"].to_numpy()[masks[key]] for key in ("train", "val", "test")
+        ]
+        np.testing.assert_array_equal(np.concatenate(eligible), np.arange(n))
+
+
+def test_equal_length_payloads_do_not_share_policy_or_writable_masks():
+    splitter = TimeSplitter(train=0.5, val=0.25, seq_len=5, pred_len=2)
+    _, first = splitter.split_data({"features": np.arange(100)}, "features")
+    first["val"][0] = True
+    _, second = splitter.split_data({"features": np.arange(100)}, "features")
+    assert not second["val"][0]
+
+    splitter.train = 0.6
+    parts, _ = splitter.split_data({"features": np.arange(100)}, "features")
+    assert len(parts["train"]) == 60

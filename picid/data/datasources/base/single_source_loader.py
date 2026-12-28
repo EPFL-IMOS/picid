@@ -45,10 +45,12 @@ class SingleSourceLoader(AbstractDataSourceLoader):
         **kwargs,
     ):
         """Initialise the single-source loader lifecycle state."""
-        super().__init__(**kwargs)
-
         self.is_part_of_multisource = is_part_of_multisource
         self.data_splitter = data_splitter if not is_part_of_multisource else None
+        snapshot = getattr(self.data_splitter, "get_cache_fingerprint", None)
+        if callable(snapshot):
+            kwargs["data_splitter"] = snapshot()
+        super().__init__(is_part_of_multisource=is_part_of_multisource, **kwargs)
 
         # Keep all loaded payloads in one place so split normalization can work
         # across concrete loaders without additional per-subclass plumbing.

@@ -61,8 +61,8 @@ class TimeStampSplitter(TimeSeriesSplitter):
         self.apply_lookback = apply_lookback
         self.splits_dict = None
         self.masks = None
-        self.create_splits_for = kwargs.get(
-            "create_splits_for", ["features", "timestamps"]
+        self.create_splits_for = list(
+            kwargs.get("create_splits_for", ["features", "timestamps"])
         )
 
         if not np.isclose(train_ratio + val_ratio, 1.0):
@@ -96,6 +96,8 @@ class TimeStampSplitter(TimeSeriesSplitter):
         if not isinstance(dates, pd.Series):
             raise ValueError("`dates` must be a pandas Series.")
 
+        if dates.empty:
+            raise ValueError("Cannot split an empty timeline.")
         if not isinstance(dates.iloc[0], pd.Timestamp):
             try:
                 dates = pd.to_datetime(dates)
@@ -104,6 +106,11 @@ class TimeStampSplitter(TimeSeriesSplitter):
 
         if len(dates) != len(data):
             raise ValueError("Length of `dates` must match length of `data`.")
+
+        if not dates.is_monotonic_increasing:
+            raise ValueError(
+                "Timestamps must be in chronological order without missing values."
+            )
 
         n = len(data)
         lookback = self.seq_len
@@ -117,9 +124,9 @@ class TimeStampSplitter(TimeSeriesSplitter):
         i_train_end = self._round_to_period_end(dates, i_train_end_est)
 
         i_val_start = i_train_end
-        i_val_end = self._round_to_period_end(
-            dates, i_val_start + int(self.val_ratio * n_pre_test)
-        )
+        # Training already rounded forward. Validation gets the remainder
+        # before the fixed test cutoff, even when test borrows history.
+        i_val_end = i_test_start
 
         if self.apply_lookback:
             i_val_start = max(0, i_val_start - lookback)
@@ -127,9 +134,12 @@ class TimeStampSplitter(TimeSeriesSplitter):
         else:
             lookback = 0
 
-        assert (i_train_end - 0) >= min_required, "Train split too short."
-        assert (i_val_end - i_val_start) >= min_required, "Validation split too short."
-        assert (i_test_end - i_test_start) >= min_required, "Test split too short."
+        if i_train_end < min_required:
+            raise ValueError("Train split too short.")
+        if i_val_end - i_val_start < min_required or i_train_end >= i_val_end:
+            raise ValueError("Validation split too short before test_start.")
+        if i_test_end - i_test_start < min_required:
+            raise ValueError("Test split too short.")
 
         train_mask = np.ones(i_train_end - 0, dtype=bool)
         val_mask = np.concatenate(
@@ -158,6 +168,24 @@ class TimeStampSplitter(TimeSeriesSplitter):
         }
         return splits_dict, masks
 
+    def get_cache_fingerprint(self) -> dict[str, Any]:
+        """Describe the split policy without including computed rows or masks."""
+        return {
+            "_target_": f"{type(self).__module__}.{type(self).__qualname__}",
+            "test_start": self.test_start.isoformat(),
+            "test_end": self.test_end.isoformat()
+            if self.test_end is not None
+            else None,
+            "train_ratio": self.train_ratio,
+            "val_ratio": self.val_ratio,
+            "seq_len": self.seq_len,
+            "label_len": self.label_len,
+            "pred_len": self.pred_len,
+            "frequency": self.frequency,
+            "apply_lookback": self.apply_lookback,
+            "create_splits_for": list(self.create_splits_for),
+        }
+
     def split_data(
         self, data_dict: Dict[str, Any], split_variable: str
     ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -178,16 +206,16 @@ class TimeStampSplitter(TimeSeriesSplitter):
         """
         data = data_dict[split_variable]
         timestamps = data_dict["timestamps"]
-        if self.splits_dict is None:
+        # A raw timeline determines the cutoff. SingleSourceLoader replaces
+        # timestamps with split slices before it processes later variables.
+        if not isinstance(timestamps, dict):
             self.splits_dict, self.masks = self.get_splits(data, timestamps)
+        elif self.masks is None or any(
+            len(timestamps[key]) != len(mask) for key, mask in self.masks.items()
+        ):
+            raise ValueError("Split timestamps do not match the current timeline.")
 
-        train = data[self.splits_dict["train"][0] : self.splits_dict["train"][1]]
-        val = data[self.splits_dict["val"][0] : self.splits_dict["val"][1]]
-        test = data[self.splits_dict["test"][0] : self.splits_dict["test"][1]]
-
-        splitted_data = {"train": train, "val": val, "test": test}
-
-        return splitted_data, self.masks
+        return self._slice_rows(data, self.splits_dict), self.masks
 
     def __repr__(self):
         return (

@@ -42,6 +42,12 @@ class TimeSeriesSplitter(ABC):
     Interface for splitters that partition one time-series payload.
     """
 
+    @staticmethod
+    def _slice_rows(data, splits: dict) -> dict:
+        """Apply half-open row offsets even when pandas labels are numeric."""
+        rows = getattr(data, "iloc", data)
+        return {key: rows[start:stop] for key, (start, stop) in splits.items()}
+
     @abstractmethod
     def split_data(self, data: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
